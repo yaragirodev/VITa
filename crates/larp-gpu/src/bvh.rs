@@ -24,6 +24,9 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 
 /// The DLL's `GetRaytracingAccelerationStructurePrebuildInfo`, as the title's import was bound.
 static CONSOLE_PREBUILD: AtomicUsize = AtomicUsize::new(0);
+static CONSOLE_BUILD: AtomicUsize = AtomicUsize::new(0);
+static CONSOLE_REHYDRATE: AtomicUsize = AtomicUsize::new(0);
+static CONSOLE_COPY: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the calls are hooked: only then are host structures built.
 pub(crate) fn hooked() -> bool {
@@ -133,27 +136,55 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 }
 
 /// In place of `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X(
-/// list, count, descs)`: the host structures alone.
-pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
+/// list, count, descs)`: the host structures alone, or the DLL's own build in software-BVH mode.
+pub extern "system" fn build(this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
+    if crate::rt::software_bvh() {
+        let orig = CONSOLE_BUILD.load(Ordering::Acquire);
+        if orig != 0 {
+            // SAFETY: the DLL's original imported function, called with the title's arguments.
+            let console: extern "system" fn(usize, usize, u32, *const u8) =
+                unsafe { std::mem::transmute(orig) };
+            console(this, list, count, descs);
+            return;
+        }
+    }
     crate::rt::built(list, count, descs);
 }
 
 /// In place of `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X(
-/// list, count, descs, cpu addresses of the sources)`: the host structures alone. The DLL's
-/// call is an HRESULT (E_INVALIDARG for a source that is not dehydrated); the host
-/// build does not read the source, and answers S_OK.
-pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
+/// list, count, descs, cpu addresses of the sources)`: the host structures alone, or the DLL's
+/// own rehydrate in software-BVH mode.
+pub extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
+    if crate::rt::software_bvh() {
+        let orig = CONSOLE_REHYDRATE.load(Ordering::Acquire);
+        if orig != 0 {
+            // SAFETY: the DLL's original imported function, called with the title's arguments.
+            let console: extern "system" fn(usize, usize, u32, *const u8, *const u64) -> i32 =
+                unsafe { std::mem::transmute(orig) };
+            return console(this, list, count, descs, cpu);
+        }
+    }
     crate::rt::rehydrated(list, count, descs, cpu);
     0
 }
 
 /// In place of `XboxBvhBuilder::CopyRaytracingAccelerationStructure(list, destination,
-/// source, mode)` (the title compacts with it): the host structures alone (a compaction
-/// compacts the host's).
-pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
+/// source, mode)` (the title compacts with it): the host structures alone, or the DLL's own
+/// copy in software-BVH mode.
+pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
+    if crate::rt::software_bvh() {
+        let orig = CONSOLE_COPY.load(Ordering::Acquire);
+        if orig != 0 {
+            // SAFETY: the DLL's original imported function, called with the title's arguments.
+            let console: extern "system" fn(usize, usize, u64, u64, u32) =
+                unsafe { std::mem::transmute(orig) };
+            console(this, list, dest, source, mode);
+            return;
+        }
+    }
     crate::rt::copied(list, dest, source, mode);
 }
 
@@ -173,10 +204,13 @@ pub fn structure_freed(at: u64) -> bool {
 }
 
 /// The hooks are in place (`apps/larp` detoured the two memory functions, then wrote the
-/// title's imports); `console_prebuild` is what the prebuild's import was bound to, called when
-/// the host has no ray tracing. Before this, the detoured memory functions run as they were.
-pub fn now_hooked(console_prebuild: usize) {
+/// title's imports); the four original DLL addresses are saved so software-BVH mode (or a host
+/// without ray tracing) can delegate back to `XboxBvhBuilder.dll`.
+pub fn now_hooked(console_prebuild: usize, console_build: usize, console_rehydrate: usize, console_copy: usize) {
     CONSOLE_PREBUILD.store(console_prebuild, Ordering::Release);
+    CONSOLE_BUILD.store(console_build, Ordering::Release);
+    CONSOLE_REHYDRATE.store(console_rehydrate, Ordering::Release);
+    CONSOLE_COPY.store(console_copy, Ordering::Release);
     HOOKED.store(true, Ordering::Release);
     tracing::info!(
         "ray-tracing structure builder: the title's calls into it are hooked (prebuild, build, rehydrate, copy), \

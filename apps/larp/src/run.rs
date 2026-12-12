@@ -391,11 +391,14 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     use larp_hle::bvh;
     const DLL: &str = "xboxbvhbuilder";
     const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
+    const BUILD: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@";
+    const REHYDRATE: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@";
+    const COPY: &str = "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@";
     let imports = [
         (PREBUILD, bvh::prebuild as *const () as usize),
-        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
-        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
-        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
+        (BUILD, bvh::build as *const () as usize),
+        (REHYDRATE, bvh::rehydrate as *const () as usize),
+        (COPY, bvh::copy as *const () as usize),
     ];
     // All four first: one missing, or bound to nothing (the prebuild's is called without host
     // ray tracing), leaves every slot as it was.
@@ -408,15 +411,12 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
         tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
         return Ok(());
     }
-    let mut console_prebuild = 0;
-    for (symbol, entry) in imports {
-        let original = image.hook_import(DLL, symbol, entry)?;
-        if symbol == PREBUILD {
-            console_prebuild = original.unwrap_or(0);
-        }
+    let mut originals = [0usize; 4];
+    for (idx, (symbol, entry)) in imports.into_iter().enumerate() {
+        originals[idx] = image.hook_import(DLL, symbol, entry)?.unwrap_or(0);
         tracing::debug!("hook: {symbol} (host ray tracing)");
     }
-    bvh::now_hooked(console_prebuild);
+    bvh::now_hooked(originals[0], originals[1], originals[2], originals[3]);
     Ok(())
 }
 

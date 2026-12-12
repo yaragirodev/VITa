@@ -104,6 +104,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         eff_count = 0;
     }
     bool split = (has_count & 4u) != 0;
+    bool mesh_pair = (has_count & 16u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -165,6 +166,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // beside it, past every buffer.
         if (g.x > 65535u) {
             g = uint3(0, 0, 0);
+        }
+        if (mesh_pair) {
+            uint cap = max(count_offset >> 16u, 1u);
+            g.x = min(g.x, cap);
         }
         asked = g.x;
         g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
@@ -290,6 +295,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
+        }
+        if (mesh_pair) {
+            uint verts = (groups.x > 0u && groups.y > 0u && groups.z > 0u) ? (count_offset & 0xFFFFu) : 0u;
+            dst_args[dst_at] = groups.x;
+            dst_args[dst_at + 1u] = groups.y;
+            dst_args[dst_at + 2u] = groups.z;
+            dst_args[dst_at + 3u] = 0u;
+            dst_args[dst_at + 4u] = verts;
+            dst_args[dst_at + 5u] = groups.x;
+            dst_args[dst_at + 6u] = 0u;
+            dst_args[dst_at + 7u] = 0u;
+            return;
         }
         if (split) {
             for (uint part = 0; part < SPLIT; part++) {
@@ -470,9 +487,46 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+/// Writes clamped `[Dispatch(12), pad(4), DrawInstanced(16)]` pair for
+/// expanded mesh indirect draws.
+const MESH_PAIR: u32 = 16;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
+
+/// Offset of the `DrawInstanced` arguments inside the 32-byte record written by
+/// [`bound_mesh_expand`].
+pub(crate) const MESH_DRAW_OFFSET: u64 = 16;
+
+/// Clamps a single 12-byte `DispatchMesh` indirect record at `src` to
+/// `max_groups` and writes a 32-byte `[DispatchArguments, pad, DrawArguments]`
+/// pair into `list`'s indirect scratch buffer.
+pub(crate) fn bound_mesh_expand(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    max_groups: u32,
+    vertices_per_group: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let max_groups = max_groups.clamp(1, PART);
+    let vertices = u16::try_from(vertices_per_group).ok().filter(|&v| v > 0)?;
+    validate_layout((10, 12, 1), src.1, None)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, dst_at) = list.indirect_slot(32)?;
+    // SAFETY: live D3D12 buffer resources.
+    let (src_base, dst_gpu) = unsafe { (src.0.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+        return None;
+    }
+    let (src_gpu, args_offset) = match src.1.checked_add(12).filter(|&end| end <= u64::from(u32::MAX)) {
+        Some(_) => (src_base, src.1 as u32),
+        None => (src_base.checked_add(src.1)?, 0),
+    };
+    let packed = (max_groups << 16) | u32::from(vertices);
+    let constants = [10u32, 12, 1, args_offset, MESH_PAIR, packed];
+    record_passes(c, &list.list, budget, &[(src_gpu, src_gpu, dst_gpu, constants, 1)]);
+    crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+    Some((dst, dst_at))
+}
 
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at

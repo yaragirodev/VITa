@@ -33,7 +33,7 @@ type Words = [u32; 10];
 
 /// Every static sampler of the title's shaders and of `shaders/replace`.
 /// Append only: an entry's index is its place, which blobs are named by.
-const TITLE: [Words; 25] = [
+const TITLE: [Words; 26] = [
     [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -59,7 +59,24 @@ const TITLE: [Words; 25] = [
     [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+    [0x15, 0x1, 0x1, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
+
+/// Upgrades `D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT` (`0x14`) to trilinear
+/// (`0x15`, `D3D12_FILTER_MIN_MAG_MIP_LINEAR`) on the host. On NVIDIA Pascal
+/// (GTX 1070/1080), `0x14` degrades `Texture3D` 3D LUT `SampleLevel(..., 0.0)`
+/// in tonemapping (`6318f669e4f17d65`) to nearest-neighbor banding; `0x15` is
+/// identical for single-mip textures and `LOD = 0`. Set `LARP_KEEP_POINT_MIP=1`
+/// to bypass.
+pub(crate) fn host_filter(filter: u32) -> u32 {
+    static KEEP_POINT: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP_POINT.get_or_init(|| larp_core::switch::on("LARP_KEEP_POINT_MIP"));
+    if !keep && filter == 0x14 {
+        0x15
+    } else {
+        filter
+    }
+}
 
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
@@ -176,7 +193,7 @@ fn nvidia(device: &ID3D12Device) -> bool {
 fn words(s: &StaticSampler) -> Words {
     let [u, v, w] = s.address;
     [
-        s.filter,
+        host_filter(s.filter),
         u,
         v,
         w,
@@ -255,9 +272,11 @@ mod tests {
         }
         assert_eq!(identity(), b"title places");
         let _ = take_run_own();
-        for (i, w) in TITLE.iter().enumerate() {
-            let name = places(device, &[sampler(w)]);
-            assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
+        for w in &TITLE {
+            let s = sampler(w);
+            let want = TITLE.iter().position(|m| *m == words(&s)).unwrap();
+            let name = places(device, &[s]);
+            assert_eq!(name, [b"sampler places".as_slice(), &(want as u32).to_le_bytes()].concat());
             assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
         let mut other = TITLE[0];

@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod placeline;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,9 +147,10 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -155,14 +158,22 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
 fn look() -> (Option<Figures>, u64) {
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l);
+    (l.figures, l.heaps)
+}
+
+fn refresh_look(l: &mut Look) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        l.figures = None;
+        l.heaps = 0;
+        l.placed = 0;
+        return;
     };
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return;
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -171,13 +182,12 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -241,17 +251,47 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under four fifths of the budget ([`placement_cap`]). Copies are made as
+/// the world loads, before its textures and targets are on the card: the
+/// fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    let Some(f) = look.figures else { return true };
+    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+        return false;
     }
-    may
+    look.placed += bytes;
+    true
+}
+
+fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
+    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+}
+
+/// What the copies leave on a card under [`SHARE_UNDER`] for frame
+/// generation, past the fifth: their own targets and input copies, which
+/// no pool names.
+const UPSCALER_ROOM: u64 = 512 << 20;
+
+/// The use the copies placed on the card may bring the card's to: four
+/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
+/// [`SHARE_UNDER`] with frame generation on.
+fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+    let cap = budget / 10 * 8;
+    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+}
+
+fn upscaler_on() -> bool {
+    crate::dlssfg::generated_each() > 0
+}
+
+fn placement_room() -> u64 {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -275,14 +315,22 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
+/// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
+/// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
+pub(crate) fn tight_budget() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match TIGHT.get() {
+        Some(&tight) => tight,
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -332,8 +380,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            "; the streamed textures' heaps: {blocks} blocks ({} MB pooled), {} MB in heaps of one texture",
+            mb(pooled),
             mb(all.saturating_sub(pooled))
         )
     });

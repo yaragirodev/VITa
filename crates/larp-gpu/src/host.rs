@@ -67,6 +67,9 @@ thread_local! {
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    /// Emulate `SV_Barycentrics` via Geometry Shader triangle inputs when the
+    /// host GPU lacks native `BarycentricsSupported`.
+    pub(crate) triangle_inputs: bool,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Each queue's fence, signalled behind what goes to it.
@@ -505,6 +508,7 @@ type SmallList = (
     Vec<std::sync::Arc<crate::shadow::Shadow>>,
 );
 static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
+static SMALL_COMPUTE_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
 
 /// The copy queue's lists ([`Host::copy_send`]), each with the submission
 /// it went ahead of and the lease of the allocator it was recorded from:
@@ -514,10 +518,15 @@ type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandLis
 static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
-/// copies it names ([`SMALL_LISTS`]).
-fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+/// copies it names ([`SMALL_LISTS`] or [`SMALL_COMPUTE_LISTS`]).
+fn keep_small(number: u64, small: Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+    keep_small_for(false, number, small, held);
+}
+
+fn keep_small_for(compute: bool, number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
     lease.closed();
-    SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
+    let pool = if compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
+    pool.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
 }
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
@@ -1280,10 +1289,13 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::drivercache::start();
     crate::shadow::let_go_idle();
+    crate::heaps::trim_idle_card_spare();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    trim_mesh_scratch(now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2562,6 +2574,21 @@ pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
     asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
 }
 
+pub(crate) fn shader_model_6_6_supported(device: &ID3D12Device) -> Option<bool> {
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut model).cast(),
+            size_of_val(&model) as u32,
+        )
+    };
+    asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
+}
+
 /// Whether the device runs mesh shaders at shader model 6.6
 /// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
 /// if a required query fails.
@@ -2579,18 +2606,7 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
     if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
         return Some(false);
     }
-    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-        HighestShaderModel: D3D_SHADER_MODEL_6_6,
-    };
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(
-            D3D12_FEATURE_SHADER_MODEL,
-            (&raw mut model).cast(),
-            size_of_val(&model) as u32,
-        )
-    };
-    asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
+    shader_model_6_6_supported(device)
 }
 
 /// What a host device's non-optional D3D12 shader capabilities
@@ -2662,34 +2678,51 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
 fn require_shader_caps(device: &ID3D12Device) {
+    let sm66 = shader_model_6_6_supported(device);
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
-    match required_shader_caps(barycentrics, mesh_shaders) {
-        RequiredShaderCaps::Supported => {}
-        RequiredShaderCaps::Unknown {
-            barycentrics_unknown,
-            mesh_shaders_unknown,
-        } => {
-            tracing::warn!(
-                "host device: {} support could not be read; continuing without startup refusal",
-                shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
-            );
+    if sm66 == Some(false) {
+        tracing::error!(
+            "host device: unsupported GPU: Shader Model 6.6 is required by all translated shaders; update driver or Agility SDK"
+        );
+        if cfg!(test) {
+            panic!("host device missing shader model 6.6");
         }
-        RequiredShaderCaps::Refused {
-            missing_barycentrics,
-            missing_mesh_shaders,
-        } => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!(
-                "{}",
-                shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
-            );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
+        std::process::exit(EXIT_UNSUPPORTED_GPU);
+    }
+    if larp_core::switch::on("LARP_STRICT_CAPS") {
+        match required_shader_caps(barycentrics, mesh_shaders) {
+            RequiredShaderCaps::Supported => {}
+            RequiredShaderCaps::Unknown {
+                barycentrics_unknown,
+                mesh_shaders_unknown,
+            } => {
+                tracing::warn!(
+                    "host device: {} support could not be read; continuing without startup refusal",
+                    shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
+                );
             }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
+            RequiredShaderCaps::Refused {
+                missing_barycentrics,
+                missing_mesh_shaders,
+            } => {
+                tracing::error!(
+                    "{}",
+                    shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
+                );
+                if cfg!(test) {
+                    panic!("host device missing required shader capabilities");
+                }
+                std::process::exit(EXIT_UNSUPPORTED_GPU);
+            }
         }
+        return;
+    }
+    if barycentrics == Some(false) {
+        tracing::info!("host device: no SV_Barycentrics; emulating via triangle-inputs Geometry Shader");
+    }
+    if mesh_shaders == Some(false) {
+        tracing::info!("host device: no hardware mesh shaders; emulating via Compute + Vertex Pulling");
     }
 }
 
@@ -2885,8 +2918,19 @@ fn ray_queries_partial(wine: bool) -> String {
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
+    // Experimental SW BVH stalls/removes Pascal GPUs on 3D scene entry and
+    // disables the `ambient` fallback; require explicit `LARP_SW_BVH=1`.
+    let sw_bvh = larp_core::switch::on("LARP_SW_BVH");
+    if sw_bvh {
+        crate::rt::enable_software_bvh();
+        tracing::info!(
+            tier = %tier_text(tier.unwrap_or(0)),
+            "host device: experimental software BVH (Compute Shaders) active; using console XboxBvhBuilder.dll + image_bvh*_intersect_ray"
+        );
+        return;
+    }
     match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
-        RayQueries::Supported => {}
+        RayQueries::Supported => crate::rt::set_hw_supported(true),
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
             tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
@@ -3193,7 +3237,7 @@ fn create() -> windows::core::Result<Host> {
             })?,
         };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
+            Type: crate::queues::compute_type(),
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -3212,9 +3256,14 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        let barycentrics = barycentrics_supported(&device).unwrap_or(true);
+        let triangle_inputs = !barycentrics
+            && std::env::var_os("LARP_TRIANGLE_INPUTS").is_none_or(|v| v != "0");
+        tracing::info!(barycentrics, triangle_inputs, "host device: barycentrics support");
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
+            triangle_inputs,
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
@@ -3279,6 +3328,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             // SAFETY: live D3D12 device.
                             crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
                         }
+                        larp_shader::emit::set_host_nvidia(vendor == 0x10de);
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
@@ -3409,6 +3459,9 @@ pub(crate) struct HostList {
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
     title: bool,
+    /// True if this list uses a `D3D12_COMMAND_LIST_TYPE_COMPUTE` allocator and
+    /// is restricted to compute-queue barriers/states (`LARP_ASYNC_COMPUTE=1`).
+    compute: bool,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -3453,6 +3506,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Device-local scratch buffer for emulated mesh-shader compute expansion
+    /// (`draw::State::draw_expanded`), grown to the largest draw recorded on the list.
+    mesh_scratch: Mutex<Option<(ID3D12Resource, u64)>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
@@ -7741,7 +7797,8 @@ impl Host {
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
+            let mesh = !larp_core::switch::on("LARP_MESH_EXPAND")
+                && mesh_shaders_supported(&self.device).unwrap_or(false);
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })
@@ -7805,24 +7862,33 @@ impl Host {
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(true)
+        self.new_list_for(false)
+    }
+
+    pub(crate) fn new_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(true, compute)
     }
 
     /// A new list, closed and on no allocator, as one given back is
     /// ([`HostList::release`]): [`HostList::reset`] opens it.
     #[track_caller]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false)
+        self.new_closed_list_for(false)
     }
 
     #[track_caller]
-    fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
+    pub(crate) fn new_closed_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(false, compute)
+    }
+
+    #[track_caller]
+    fn counted_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list(open);
+        let list = self.make_list(open, compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -7882,20 +7948,22 @@ impl Host {
     /// [`Host::closed_list`] for a host list's prelude or list behind,
     /// counted as a prelude ([`LISTS`]).
     #[track_caller]
-    fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
+    fn prelude_list(&self, compute: bool) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list(crate::allocators::DIRECT)
+        self.closed_list(crate::queues::allocator_kind(compute))
     }
 
     /// A host list, open on one of this thread's allocators or closed on
     /// none.
-    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn make_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
+        let kind = crate::queues::allocator_kind(compute);
+        let is_compute = kind == crate::allocators::COMPUTE;
         let (lease, list) = if open {
-            let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+            let (lease, list) = crate::allocators::create(kind, &self.device)?;
             (Some(lease), list)
         } else {
-            (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+            (None, crate::allocators::closed_list(kind, &self.device)?)
         };
         {
             let prelude = OnceLock::new();
@@ -7914,6 +7982,7 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
+                compute: is_compute,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -7926,6 +7995,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                mesh_scratch: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
@@ -7993,9 +8063,16 @@ impl Host {
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
+        self.small_list_for(false)
+    }
+
+    fn small_list_for(&self, compute: bool) -> Option<Small> {
+        let kind = crate::queues::allocator_kind(compute);
+        let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
         let kept = {
-            let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
+            let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back.
             for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 *lease = None;
@@ -8004,9 +8081,9 @@ impl Host {
         };
         let list = match kept {
             Some(list) => list,
-            None => self.closed_list(crate::allocators::DIRECT)?,
+            None => self.closed_list(kind)?,
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
+        match crate::submitzones::host(|| crate::allocators::open(kind, &list)) {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "submissions: a list sent ahead of one did not open");
@@ -8021,8 +8098,8 @@ impl Host {
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
     /// had, the wait not be recorded or the list not be closed.
-    fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
-        let (lease, list) = self.small_list()?;
+    fn sync_list(&self, number: u64, compute: bool) -> Option<ID3D12CommandList> {
+        let (lease, list) = self.small_list_for(compute)?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
         let recorded = crate::barriers::sync_on(&list).is_ok();
         // (A list not sent is not closed for the card's times: they are
@@ -8034,7 +8111,7 @@ impl Host {
         // recorded, as a list kept is.
         let closed = unsafe { list.Close() }.is_ok();
         let out = if recorded && closed { list.cast().ok() } else { None };
-        keep_small(number, (lease, list), Vec::new());
+        keep_small_for(compute, number, (lease, list), Vec::new());
         out
     }
 
@@ -10887,6 +10964,7 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -11094,7 +11172,7 @@ impl Host {
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
-                && let Some(sync) = self.sync_list(this_submission)
+                && let Some(sync) = self.sync_list(this_submission, list.is_compute())
             {
                 lists.push(Some(sync));
             }
@@ -11987,12 +12065,17 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
+        let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
+        let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
     }
 
     /// The side `side` was closed ([`HostList::open_side`]).
@@ -12043,6 +12126,9 @@ impl HostList {
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
+        }
+        if let Some((buffer, cap)) = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            give_mesh_scratch(buffer, cap);
         }
     }
 
@@ -12202,6 +12288,15 @@ impl HostList {
             }
             from
         };
+        let (from, to) = if self.compute {
+            const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+            (from & COMPUTE_STATES, to & COMPUTE_STATES)
+        } else {
+            (from, to)
+        };
+        if from == to {
+            return;
+        }
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -12213,12 +12308,20 @@ impl HostList {
         if crate::perf_flags::opt_list_reuse() && !self.has_away.swap(false, Ordering::Relaxed) {
             return;
         }
+        const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
             .iter()
             .filter_map(|(copy, state)| {
                 let rest = copy.rest()?;
-                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
+                let (from, to) = if self.compute {
+                    (*state & COMPUTE_STATES, rest & COMPUTE_STATES)
+                } else {
+                    (*state, rest)
+                };
+                (from != to).then(|| {
+                    transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32))
+                })
             })
             .collect();
         if !barriers.is_empty() {
@@ -12340,7 +12443,7 @@ impl HostList {
         if fills.is_empty() {
             return None;
         }
-        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
+        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list(self.compute))).as_ref() else {
             fail(format_args!("no host list for a prelude"));
         };
         // SAFETY: the prelude's last submission has finished (the list's
@@ -12669,9 +12772,14 @@ impl HostList {
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let constants = if self.compute {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -12845,7 +12953,7 @@ impl HostList {
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
     pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
+        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list(self.compute))).as_ref()?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
@@ -13173,6 +13281,66 @@ impl HostList {
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// A device-local unordered-access buffer of at least `size` bytes for
+    /// compute-emulated mesh-shader expansion, reused across draws in one
+    /// recording and returned to [`MESH_SCRATCH_POOL`] on [`HostList::clear`].
+    /// With `shrink`, halves the request down to 4 MiB if VRAM allocation fails.
+    pub(crate) fn mesh_scratch(&self, size: u64, shrink: bool) -> Option<(ID3D12Resource, u64)> {
+        let needed = size.max(2 << 20).next_multiple_of(64 << 10);
+        let mut slot = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((buffer, cap)) = &*slot
+            && *cap >= needed
+        {
+            return Some((buffer.clone(), *cap));
+        }
+        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
+        let (buffer, alloc) = if let Some(pooled) = take_mesh_scratch(needed) {
+            pooled
+        } else {
+            let host = host()?;
+            let mut alloc = prev
+                .saturating_mul(2)
+                .max(needed)
+                .next_multiple_of(64 << 10);
+            let floor = if shrink { (4 << 20).min(needed) } else { needed };
+            let mut made = None;
+            loop {
+                if let Some(buffer) = crate::heaps::buffer(
+                    &host.device,
+                    crate::heaps::Kind::Card,
+                    Pool::Geometry,
+                    alloc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+                .or_else(|| host.uav_buffer(Pool::Geometry, alloc))
+                {
+                    made = Some((buffer, alloc));
+                    break;
+                }
+                if alloc < needed
+                    && let Some(pooled) = take_mesh_scratch(alloc)
+                {
+                    made = Some(pooled);
+                    break;
+                }
+                if !shrink || alloc <= floor {
+                    break;
+                }
+                alloc = (alloc / 2).max(floor).next_multiple_of(64 << 10);
+            }
+            let (buffer, alloc) = made?;
+            name(&buffer, || format!("mesh scratch {alloc:#x}"));
+            (buffer, alloc)
+        };
+        let old = slot.replace((buffer.clone(), alloc));
+        drop(slot);
+        if let Some((old_buf, _)) = old {
+            self.keep(&old_buf);
+        }
+        Some((buffer, alloc))
     }
 
     /// A place of `size` bytes in the list's indirect scratch buffer
@@ -13798,25 +13966,19 @@ impl Batch {
             // and the submitting thread's own share.
             let me = std::thread::current().id();
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
-            let n = self.refreshes.len() as u64;
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
-                        let at = std::time::Instant::now();
-                        Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
+            let items: Vec<_> = self.refreshes.drain(..).collect();
+            let n = items.len() as u64;
+            let times_work = times.clone();
+            crate::shadow::wide_for_each(items, move |gathered| {
+                let at = std::time::Instant::now();
+                Self::update(gathered);
+                let us = at.elapsed().as_micros() as u64;
+                times_work[0].fetch_add(us, Ordering::Relaxed);
+                times_work[1].fetch_max(us, Ordering::Relaxed);
+                if std::thread::current().id() == me {
+                    times_work[2].fetch_add(us, Ordering::Relaxed);
+                }
+            });
             let wall = started.elapsed().as_micros() as u64;
             for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
                 .into_iter()
@@ -14195,8 +14357,9 @@ pub(crate) fn on_wine() -> bool {
 }
 
 /// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone.
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+/// wrote), leaving pages that are not mapped alone. Whether every byte was
+/// written: if not, a 4 KiB piece or more was not (others may have been).
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -14230,17 +14393,20 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
-        return;
+        return true;
     }
+    let mut all = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 if !write(at, n) {
+                    all = false;
                     crate::shadow::race(7, || format!("our write into title memory at {at:#x}+{n:#x} failed"));
                 }
             });
         }
     });
+    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -17792,25 +17958,22 @@ impl Host {
     pub(crate) fn card_mapped_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.card_mapped_buffer_as(pool, size, false)
     }
+}
 
-    /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
-    /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
-    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
-    /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
-    /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
-    pub(crate) fn card_mapped_buffer_as(
-        &self,
-        pool: Pool,
-        size: u64,
-        uav: bool,
-    ) -> Option<(ID3D12Resource, *mut u8)> {
-        #[derive(Clone, Copy)]
-        enum Kind {
-            GpuUpload,
-            Cvv,
-        }
-        static KIND: OnceLock<Option<Kind>> = OnceLock::new();
-        let kind = (*KIND.get_or_init(|| {
+#[derive(Clone, Copy)]
+enum CardMappedKind {
+    GpuUpload,
+    Cvv,
+}
+
+impl Host {
+    pub(crate) fn card_mapped_supported(&self) -> bool {
+        self.card_mapped_kind().is_some()
+    }
+
+    fn card_mapped_kind(&self) -> Option<CardMappedKind> {
+        static KIND: OnceLock<Option<CardMappedKind>> = OnceLock::new();
+        *KIND.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: a plain query into a struct of its size.
             let asked = unsafe {
@@ -17823,7 +17986,7 @@ impl Host {
             if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
-                Some(Kind::GpuUpload)
+                Some(CardMappedKind::GpuUpload)
             } else if self.is_discrete_nvidia()
                 && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
             {
@@ -17836,7 +17999,7 @@ impl Host {
                         "card memory the CPU maps"
                     );
                     crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
-                    Some(Kind::Cvv)
+                    Some(CardMappedKind::Cvv)
                 } else {
                     let mib = total >> 20;
                     tracing::info!(
@@ -17852,7 +18015,21 @@ impl Host {
                 crate::nvapi::note_status("off or unavailable");
                 None
             }
-        }))?;
+        })
+    }
+
+    /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
+    /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
+    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
+    /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
+    /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
+    pub(crate) fn card_mapped_buffer_as(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        let kind = self.card_mapped_kind()?;
         let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -17872,7 +18049,7 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             let created = match kind {
-                Kind::GpuUpload => self.device.CreateCommittedResource(
+                CardMappedKind::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
@@ -17880,7 +18057,7 @@ impl Host {
                     None,
                     &mut buffer,
                 ),
-                Kind::Cvv => {
+                CardMappedKind::Cvv => {
                     let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
                     match heap {
                         Ok(heap) => {
@@ -19310,6 +19487,7 @@ pub(crate) mod pix_test_support {
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
+            compute: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -19322,6 +19500,7 @@ pub(crate) mod pix_test_support {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
+            mesh_scratch: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
             repeat: std::sync::atomic::AtomicU8::new(0),
@@ -19478,5 +19657,158 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+const MESH_SCRATCH_POOL_MAX_BYTES: u64 = 128 << 20;
+const MESH_SCRATCH_POOL_MAX_BUFFERS: usize = 32;
+const MESH_SCRATCH_POOL_IDLE_MS: u64 = 10_000;
+
+struct MeshScratchResource(ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded; pooled buffers are idle and in `COMMON` state.
+unsafe impl Send for MeshScratchResource {}
+
+struct PooledScratch<T> {
+    item: T,
+    cap: u64,
+    returned_ms: u64,
+}
+
+/// Bounded best-fit pool of idle `mesh_scratch` buffers returned by finished
+/// command lists (`HostList::clear`), capped so `list::IDLE` does not retain
+/// gigabytes of per-list `Pool::Geometry` VRAM across frames.
+struct ScratchPool<T> {
+    entries: Vec<PooledScratch<T>>,
+    bytes: u64,
+    max_bytes: u64,
+    max_entries: usize,
+}
+
+impl<T> ScratchPool<T> {
+    const fn new(max_bytes: u64, max_entries: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+            max_bytes,
+            max_entries,
+        }
+    }
+
+    fn take(&mut self, needed: u64) -> Option<(T, u64)> {
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.cap >= needed)
+            .min_by_key(|(_, entry)| entry.cap)
+            .map(|(idx, _)| idx)?;
+        let entry = self.entries.swap_remove(best);
+        self.bytes -= entry.cap;
+        Some((entry.item, entry.cap))
+    }
+
+    fn give(&mut self, item: T, cap: u64, now_ms: u64, evicted: &mut Vec<T>) {
+        if cap == 0 || cap > self.max_bytes || self.max_entries == 0 {
+            evicted.push(item);
+            return;
+        }
+        while self.entries.len() >= self.max_entries || self.bytes + cap > self.max_bytes {
+            let old = self.entries.remove(0);
+            self.bytes -= old.cap;
+            evicted.push(old.item);
+        }
+        self.bytes += cap;
+        self.entries.push(PooledScratch { item, cap, returned_ms: now_ms });
+    }
+
+    fn trim(&mut self, now_ms: u64, idle_ms: u64, evicted: &mut Vec<T>) {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if now_ms.saturating_sub(self.entries[i].returned_ms) >= idle_ms {
+                let old = self.entries.swap_remove(i);
+                self.bytes -= old.cap;
+                evicted.push(old.item);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+static MESH_SCRATCH_POOL: Mutex<ScratchPool<MeshScratchResource>> = Mutex::new(ScratchPool::new(
+    MESH_SCRATCH_POOL_MAX_BYTES,
+    MESH_SCRATCH_POOL_MAX_BUFFERS,
+));
+
+fn take_mesh_scratch(needed: u64) -> Option<(ID3D12Resource, u64)> {
+    let (item, cap) = MESH_SCRATCH_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(needed)?;
+    Some((item.0, cap))
+}
+
+fn give_mesh_scratch(buffer: ID3D12Resource, cap: u64) {
+    let mut evicted = Vec::new();
+    {
+        let mut pool = MESH_SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.give(MeshScratchResource(buffer), cap, now_ms(), &mut evicted);
+    }
+    drop(evicted);
+}
+
+fn trim_mesh_scratch(now_ms: u64) {
+    let mut evicted = Vec::new();
+    {
+        let mut pool = MESH_SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.trim(now_ms, MESH_SCRATCH_POOL_IDLE_MS, &mut evicted);
+    }
+    drop(evicted);
+}
+
+#[cfg(test)]
+mod mesh_scratch_pool_tests {
+    use super::ScratchPool;
+
+    #[test]
+    fn picks_best_fit_and_enforces_byte_and_count_caps() {
+        let mut pool = ScratchPool::new(40, 2);
+        let mut evicted = Vec::new();
+
+        pool.give("two", 2, 100, &mut evicted);
+        pool.give("thirty_two", 32, 110, &mut evicted);
+        assert!(evicted.is_empty());
+        assert_eq!(pool.bytes, 34);
+
+        // Next return exceeds both count cap (2) and byte cap (34 + 32 > 40),
+        // evicting both older entries FIFO so the pool stays within 40 bytes.
+        pool.give("big", 32, 120, &mut evicted);
+        assert_eq!(evicted, vec!["two", "thirty_two"]);
+        assert_eq!(pool.bytes, 32);
+
+        evicted.clear();
+        let mut pool = ScratchPool::new(64, 3);
+        pool.give("a_32", 32, 100, &mut evicted);
+        pool.give("b_8", 8, 110, &mut evicted);
+        pool.give("c_16", 16, 120, &mut evicted);
+        assert!(evicted.is_empty());
+        assert_eq!(pool.bytes, 56);
+
+        // Best-fit picks 16 for a 10-byte request instead of 32.
+        assert_eq!(pool.take(10), Some(("c_16", 16)));
+        assert_eq!(pool.bytes, 40);
+
+        // Oversized buffer past pool cap is immediately evicted.
+        pool.give("too_big", 65, 130, &mut evicted);
+        assert_eq!(evicted, vec!["too_big"]);
+        assert_eq!(pool.bytes, 40);
+
+        // Idle trim removes only entries inactive >= idle_ms.
+        evicted.clear();
+        pool.trim(10_105, 10_000, &mut evicted);
+        assert_eq!(evicted, vec!["a_32"]);
+        assert_eq!(pool.bytes, 8);
+        assert_eq!(pool.take(1), Some(("b_8", 8)));
+        assert_eq!(pool.bytes, 0);
     }
 }

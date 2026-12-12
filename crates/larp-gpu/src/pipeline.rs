@@ -60,10 +60,19 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    cull: bool,
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A pixel program re-emitted with triangle-input barycentric fallback.
+    triangle_pixel: OnceLock<Result<Vec<u8>, String>>,
+    /// Quad-masked pixel program re-emitted with triangle-input fallback.
+    quad_triangle_pixel: OnceLock<Result<Vec<u8>, String>>,
+    /// A mesh shader lowered to Compute expansion + vertex-pulling VS.
+    expanded_mesh: OnceLock<Result<larp_shader::emit::MeshExpansion, String>>,
+    /// The indirect-light pass role for this shader, if any (`crate::ambient`).
+    pub(crate) ambient: Option<crate::ambient::Role>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -109,9 +118,14 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                triangle_pixel: OnceLock::new(),
+                quad_triangle_pixel: OnceLock::new(),
+                expanded_mesh: OnceLock::new(),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
             })
         })
         .clone()
@@ -305,6 +319,40 @@ impl Shader {
             },
         )
     }
+
+    /// Pixel program re-translated with triangle-input fallback instead of
+    /// `SV_Barycentrics`, for GPUs lacking hardware barycentrics.
+    pub(crate) fn triangle_pixel(&self, quad: bool) -> Result<&[u8], &str> {
+        let cell = if quad { &self.quad_triangle_pixel } else { &self.triangle_pixel };
+        cell.get_or_init(|| {
+            if self.stage != "pixel" {
+                return Err("triangle inputs on a non-pixel shader".to_owned());
+            }
+            let mut host = if quad {
+                crate::shader_cache::host_shader_quad_triangle(&self.container)?
+            } else {
+                crate::shader_cache::host_shader_triangle(&self.container)?
+            };
+            let _ = crate::shader_replace::apply(&self.hash, self.stage, &mut host);
+            Ok(host.dxil)
+        })
+        .as_deref()
+        .map_err(String::as_str)
+    }
+
+    /// Compute + vertex-pulling expansion of a mesh shader for GPUs without
+    /// hardware mesh shaders.
+    pub(crate) fn expanded_mesh(&self) -> Result<&larp_shader::emit::MeshExpansion, &str> {
+        self.expanded_mesh
+            .get_or_init(|| {
+                if self.stage != "mesh" {
+                    return Err("mesh expansion of a non-mesh shader".to_owned());
+                }
+                crate::shader_cache::host_shader_mesh_expansion(&self.container)
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -377,9 +425,14 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
+        cull: false,
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        triangle_pixel: OnceLock::new(),
+        quad_triangle_pixel: OnceLock::new(),
+        expanded_mesh: OnceLock::new(),
+        ambient: None,
     }))
 }
 
@@ -460,7 +513,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
 pub(crate) fn is_builder(this: This) -> bool {
-    !this.is_null() && pipeline(this).builder
+    !this.is_null() && pipeline(this).builder && !crate::rt::software_bvh()
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -637,7 +690,7 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() {
+    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
         return None;
     }
     shaders
@@ -732,7 +785,12 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline: created");
     let host = make::Pending::new(shaders.clone(), graphics);
-    let builder = of_builder(&shaders);
+    let builder = if of_builder(&shaders) {
+        let _ = crate::host::host();
+        !crate::rt::software_bvh()
+    } else {
+        false
+    };
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {
@@ -935,6 +993,18 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
+}
+
+pub(crate) fn retain(this: This) {
+    if !this.is_null() {
+        object::add_ref(this);
+    }
+}
+
+pub(crate) fn release_ref(this: This) {
+    if !this.is_null() {
+        release(this);
+    }
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.

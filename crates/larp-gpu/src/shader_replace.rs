@@ -989,8 +989,24 @@ fn initialized_nvidia_shadow_info<T>(
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
+fn uses_dxr(dxil: &[u8]) -> bool {
+    Container::parse(dxil).ok().is_some_and(|c| {
+        c.part(FourCC::SFI0)
+            .and_then(|p| p.data.first_chunk::<8>())
+            .is_some_and(|bits| u64::from_le_bytes(*bits) & 0x10_0000 != 0)
+    })
+}
+
+fn is_dxr_replacement(file: &File) -> bool {
+    !file.views.is_empty() || file.heap || uses_dxr(&file.bytes)
+}
+
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    if crate::rt::software_bvh() && is_dxr_replacement(base) {
+        tracing::debug!(hash, stage, "shader replacement skipped in software-BVH mode (uses DXR RayQuery)");
+        return None;
+    }
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -1152,6 +1168,9 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
+    if crate::rt::software_bvh() && is_dxr_replacement(file) {
+        return None;
+    }
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);

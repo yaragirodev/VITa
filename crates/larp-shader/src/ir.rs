@@ -1249,6 +1249,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // left out under `stall_guard_off`.
         decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
     };
+    // Blocks reached earlier in reverse postorder indicate loop back-edges.
+    let mut rpo = vec![usize::MAX; n];
+    for (i, &block) in reverse_postorder(&p.blocks).iter().enumerate() {
+        rpo[block] = i;
+    }
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
         let mut inside = vec![false; n];
@@ -1269,6 +1274,42 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // entered only through the branch
         for x in (0..n).filter(|&x| inside[x]) {
             if p.blocks[x].preds.iter().any(|&q| q != b && !inside[q]) {
+                return None;
+            }
+        }
+        // A loop inside the skipped region whose latch branches on an SCC
+        // joined across an inner branch (e.g. `s_and_saveexec_b64; s_cbranch_execz`
+        // skipping the exit compare before `s_cbranch_scc0`, as in 5dc3b25986622949)
+        // can fail to terminate when walked with `EXEC == 0`, even across rotated
+        // latch pads (`deVIant` commit 0f86c28).
+        let mut in_loop = vec![false; n];
+        for tail in (0..n).filter(|&t| inside[t]) {
+            for h in p.blocks[tail].exit.successors() {
+                if !inside[h] || rpo[h] == usize::MAX || rpo[h] > rpo[tail] {
+                    continue;
+                }
+                in_loop[h] = true;
+                in_loop[tail] = true;
+                let mut back = vec![tail];
+                while let Some(u) = back.pop() {
+                    if u == h {
+                        continue;
+                    }
+                    for &q in &p.blocks[u].preds {
+                        if inside[q] && !in_loop[q] {
+                            in_loop[q] = true;
+                            back.push(q);
+                        }
+                    }
+                }
+            }
+        }
+        for x in (0..n).filter(|&x| in_loop[x]) {
+            if let Some(term) = p.blocks[x].insts.last()
+                && matches!(term.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
+                && let Some(scc) = term.read(Reg::Scc)
+                && p.blocks[x].phis.iter().any(|phi| phi.value == scc)
+            {
                 return None;
             }
         }

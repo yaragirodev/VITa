@@ -193,12 +193,35 @@ unsafe impl Send for Ready {}
 unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
+static SW_BVH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HW_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether hardware DXR 1.1 ray queries are supported and enabled.
+pub(crate) fn set_hw_supported(on: bool) {
+    HW_SUPPORTED.store(on, Ordering::Release);
+}
+
+/// Whether either hardware DXR 1.1 or software BVH ray tracing is active.
+pub(crate) fn is_tracing_active() -> bool {
+    software_bvh() || (crate::bvh::hooked() && HW_SUPPORTED.load(Ordering::Acquire))
+}
+
+/// Enables software BVH mode (console `XboxBvhBuilder.dll` + compute-shader
+/// `image_bvh*_intersect_ray` lowering) instead of host DXR 1.1 structures.
+pub(crate) fn enable_software_bvh() {
+    SW_BVH.store(true, Ordering::Release);
+}
+
+/// Whether software BVH mode is active.
+pub(crate) fn software_bvh() -> bool {
+    SW_BVH.load(Ordering::Acquire)
+}
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
-/// `None` without the builder's hooks or below ray-tracing tier 1.1.
+/// `None` without the builder's hooks, in software-BVH mode, or below ray-tracing tier 1.1.
 fn ready() -> Option<&'static Ready> {
-    if !crate::bvh::hooked() {
+    if !crate::bvh::hooked() || software_bvh() {
         return None;
     }
     READY

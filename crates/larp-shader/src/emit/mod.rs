@@ -110,11 +110,15 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod mesh_expand;
 mod own_bits;
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod triangle;
 pub mod validator;
 mod wave;
 
@@ -122,15 +126,17 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use mesh_expand::MeshExpansion;
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_max_wave, host_rdna, host_uses_wave32, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_DATA, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use triangle::{needs_barycentrics, triangle_inputs_gs, with_triangle_inputs};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -174,13 +180,19 @@ pub fn loop_report() -> bool {
     })
 }
 
-/// The clean-up passes that run over a translated program before it is
-/// written (`bitcode::opt`): a set of that module's pass bits. Every pass
-/// is exact, so the switch is for telling a translator fault from a
-/// clean-up fault, and for measuring what the clean-up is worth.
+/// Use the host's float multiply for the legacy multiply family.
+const FAST_MUL_LEGACY: u32 = 256;
+
+/// Enable LLVM/DXIL fast-math flags (`fast`) on f32 arithmetic and lower
+/// f32/f16 max/min, med3, fract, f32-to-f16, and mad/mac to direct hardware
+/// DXIL intrinsics instead of multi-instruction NaN/signed-zero/software
+/// emulations.
+pub(crate) const FAST_FP: u32 = 512;
+
+/// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
 /// - unset: every pass.
-/// - `0`: none (the module as the lowering made it).
+/// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
 ///   says about its condition, 16 one read for one place within a block,
@@ -188,12 +200,73 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 unsigned address bounds and integer cast chains.
+///   256 host float multiplication for legacy instructions, including its
+///   usual signed-zero and NaN/Inf behavior.
+///   512 fast-math flags on f32 binary ops (`fast`), hardware `legacyF32ToF16`,
+///   direct `FMax`/`FMin`/`Frac`/`FMad`/`Saturate`, and f32 algebraic folding.
+///   1024 native float classification and folds for lane counts, uniform
+///   broadcasts, quad differences, float joins, and (with 512) f16 round trips.
+///   2048 eliminate per-lane register selects where all uses share a guard,
+///   and reuse dominating values exposed by late rewrites.
+///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
+///   interval scan loop rewriting.
+///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// The bits of [`rdna_float`].
+pub mod rdna {
+    /// `v_max_f32` and the like: the host's FMax and FMin, without the code
+    /// that orders -0 below +0.
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32` and the like (0 times anything is 0): a plain product
+    /// where no factor can be an infinity or no number where the other is 0,
+    /// and one comparison where it can. A zero may have the other sign.
+    pub const LEGACY: u32 = 2;
+    /// `v_med3_f32` of a value between two ordered constants: a minimum of a
+    /// maximum.
+    pub const MED3: u32 = 4;
+    /// `v_fract_f32`: the host's Frc as it is.
+    pub const FRACT: u32 = 8;
+    /// Bits proved bit-exact (up to zero sign on `mul_legacy`) on WARP and
+    /// tested hardware.
+    pub const PORTABLE: u32 = LEGACY | MED3;
+    /// Bits proved bit-exact on NVIDIA hardware (`FMax`/`FMin` orders `-0` below `+0`).
+    pub const NVIDIA: u32 = MAX_MIN | LEGACY | MED3;
+    pub const ALL: u32 = 15;
+}
+
+/// Which of the console's float instructions are emitted as native host operations:
+/// [`rdna::ALL`] on AMD RDNA ([`set_host_rdna`]), [`rdna::NVIDIA`] on NVIDIA GPUs
+/// ([`set_host_nvidia`]), and [`rdna::PORTABLE`] elsewhere; overridden by `LARP_RDNA_FLOAT`
+/// (decimal or `0x` hex; `0` disables all).
+pub fn rdna_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| rdna_float_explicit().unwrap_or(rdna::ALL))
+}
+
+/// Explicit `LARP_RDNA_FLOAT` override if set and non-empty in the environment.
+pub(super) fn rdna_float_explicit() -> Option<u32> {
+    static EXPLICIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *EXPLICIT.get_or_init(|| {
+        let value = std::env::var("LARP_RDNA_FLOAT").ok();
+        parse_explicit_set(value.as_deref(), rdna::ALL)
+    })
+}
+
+fn parse_explicit_set(value: Option<&str>, all: u32) -> Option<u32> {
+    let trimmed = value.map(str::trim).filter(|v| !v.is_empty())?;
+    let parsed = match trimmed.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => trimmed.parse().ok(),
+    }?;
+    Some(parsed & all)
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
@@ -205,7 +278,8 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    parsed.map_or(all, |n| n & all)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -324,22 +398,71 @@ pub struct UserData {
     pub dword: u32,
 }
 
+thread_local! {
+    static SW_BVH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Emit shaders without substituting inlined BVH walks for DXR 1.1 ray queries,
+/// keeping software `image_bvh*_intersect_ray` compute lowering instead.
+pub fn with_software_bvh<R>(emit: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SW_BVH.set(self.0);
+        }
+    }
+    let _restore = Restore(SW_BVH.replace(true));
+    emit()
+}
+
+fn software_bvh() -> bool {
+    SW_BVH.get()
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-    // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    // form does not translate, or skipped in software-BVH mode.
+    if !software_bvh()
+        && let Some(q) = sites::substituted(&c, &native, &p)
+    {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
     }
     translate_built(&c, &native, &p)
+}
+
+/// Translates a console mesh shader into a Compute expansion shader and a
+/// vertex-pulling Vertex Shader for GPUs without hardware mesh shaders.
+pub fn translate_mesh_expansion(container: &[u8]) -> Result<MeshExpansion, ShaderError> {
+    let _zone = larp_tracy::zone!("shader: translate mesh expansion");
+    let c = Container::parse(container)?;
+    let mut native = translated_program(&c)?;
+    postfx::apply(&mut native);
+    if native.stage != HwStage::Ms {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "mesh expansion of a non-mesh program",
+        });
+    }
+    let p = crate::spill::build(&native)?;
+    ir::with_gone(by_hash::stripped_gone(&c), || {
+        let _rules = by_hash::enter(by_hash::rules(&c));
+        let _hash = by_hash::enter_hash(by_hash::hash(&c));
+        let _lowering = by_hash::enter_lowering(by_hash::lowering(&c));
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        emit_mesh_expansion(&c, &native, &p, &st, &io, &res)
+    })
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -420,7 +543,9 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
 /// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
-    sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
+    !software_bvh()
+        && sites::counted()
+        && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
@@ -960,15 +1085,14 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     r
 }
 
-/// The translated program, and the wave size it requires of the host.
-fn emit_program(
+fn prepare_parts<'a>(
     c: &Container,
-    native: &NativeProgram,
-    p: &ir::Program,
-    st: &structure::Structured,
-    io: &io::Io,
-    res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+    native: &'a NativeProgram,
+    p: &'a ir::Program,
+    st: &'a structure::Structured,
+    io: &'a io::Io,
+    res: &'a resource::Resources,
+) -> Result<lower::Parts<'a>, ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1039,7 +1163,7 @@ fn emit_program(
         }
         _ => 0,
     };
-    let parts = lower::Parts {
+    Ok(lower::Parts {
         native,
         p,
         st,
@@ -1049,11 +1173,12 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
-    let wave_size = l.wave_size;
-    let shader = HostShader {
-        stage: native.stage,
+    })
+}
+
+fn host_shader(stage: HwStage, res: &resource::Resources, l: lower::Lowered) -> HostShader {
+    HostShader {
+        stage,
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -1078,8 +1203,145 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+    }
+}
+
+/// The translated program, and the wave size it requires of the host.
+fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let parts = prepare_parts(c, native, p, st, io, res)?;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let wave_size = l.wave_size;
+    Ok((host_shader(native.stage, res, l), wave_size))
+}
+
+fn emit_mesh_expansion(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<MeshExpansion, ShaderError> {
+    let parts = prepare_parts(c, native, p, st, io, res)?;
+    if !parts.inputs.is_empty() {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "mesh expansion with an incompatible input signature",
+        });
+    }
+    if native.layout.iter().any(|root| {
+        root.slot == SLOT_MESH_DATA
+            && root.root == RootType::Descriptor
+            && native
+                .used
+                .iter()
+                .find(|used| used.user_data == root.user_data)
+                .is_some_and(|used| used.kind == crate::native::ResourceType::Uav)
+    }) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "mesh expansion root UAV register in use",
+        });
+    }
+    let layout = mesh_expand::Layout::new(&native.io, &parts.outputs, &parts.prims)?;
+    let mut lowered = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        lower::expand_mesh(&parts, layout)
+    })?;
+    let outputs = std::mem::take(&mut lowered.outputs);
+    let prims = std::mem::take(&mut lowered.prims);
+    let compute = host_shader(HwStage::Cs, res, lowered);
+    let vertex = mesh_expand::vertex_shader(layout, outputs, prims);
+    Ok(MeshExpansion {
+        compute,
+        vertex,
+        bytes_per_group: layout.bytes_per_group,
+        vertices_per_group: layout.primitives * 3,
+    })
+}
+
+fn vertex_output_interpolation(
+    data: &[u8],
+    outputs: &mut [container::SigElement],
+) -> Result<(), ShaderError> {
+    signature_interpolation(data, outputs, true)
+}
+
+fn signature_interpolation(
+    mut data: &[u8],
+    signature: &mut [container::SigElement],
+    vertex_outputs: bool,
+) -> Result<(), ShaderError> {
+    const TRUNCATED: ShaderError =
+        ShaderError::Malformed("truncated pipeline validation data");
+    fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
+        let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
+        *data = tail;
+        Ok(head)
+    }
+    fn size(data: &mut &[u8]) -> Result<usize, ShaderError> {
+        Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()) as usize)
+    }
+    let info_size = size(&mut data)?;
+    let info = take(&mut data, info_size)?;
+    if info.len() < 36 || info[24] != u8::from(vertex_outputs) {
+        return Ok(());
+    }
+    let (start, count) = if vertex_outputs {
+        (info[28], info[29])
+    } else {
+        (0, info[28])
     };
-    Ok((shader, wave_size))
+    if count == 0 {
+        return Ok(());
+    }
+    let resources = size(&mut data)?;
+    if resources != 0 {
+        let stride = size(&mut data)?;
+        take(&mut data, resources.checked_mul(stride).ok_or(TRUNCATED)?)?;
+    }
+    let strings = size(&mut data)?;
+    take(&mut data, strings)?;
+    let indices = size(&mut data)?;
+    take(&mut data, indices.checked_mul(4).ok_or(TRUNCATED)?)?;
+    let stride = size(&mut data)?;
+    if stride < 16 {
+        return Err(TRUNCATED);
+    }
+    take(
+        &mut data,
+        usize::from(start).checked_mul(stride).ok_or(TRUNCATED)?,
+    )?;
+    let elements = take(
+        &mut data,
+        usize::from(count).checked_mul(stride).ok_or(TRUNCATED)?,
+    )?;
+    for record in elements.chunks_exact(stride) {
+        let packed = record[10];
+        if packed & 0x40 == 0 {
+            continue;
+        }
+        if record[13] > 7 {
+            return Err(ShaderError::Malformed("invalid signature interpolation"));
+        }
+        let first = u32::from(record[9]);
+        let rows = first..first + u32::from(record[8]);
+        for output in signature.iter_mut().filter(|e| {
+            e.row.is_some_and(|r| rows.contains(&r))
+                && e.col == ((packed >> 4) & 3)
+                && e.cols == (packed & 15)
+                && e.kind == record[11]
+        }) {
+            output.interp = record[13];
+        }
+    }
+    Ok(())
 }
 
 /// Per-element interpolation modes from a console container's `PSV0` part,

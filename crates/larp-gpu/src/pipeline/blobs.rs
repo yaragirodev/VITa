@@ -507,6 +507,18 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// If this thread is warming (`unless_on_disk`) and the graphics blob
+/// `name` is already on disk or queued, records `name` as the last asked
+/// name, marks this creation passed over, and returns `true`.
+pub(crate) fn skip_if_warming(name: &str) -> bool {
+    if WARMING.get().0 && store().is_some_and(|store| store.on_disk(name)) {
+        LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+        WARMING.set((true, true));
+        return true;
+    }
+    false
+}
+
 /// Runs `f` counting the pipelines it creates as in play: made by a title
 /// thread that waited for them ([`super::make::wait_for`]).
 pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {

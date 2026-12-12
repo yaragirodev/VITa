@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, MeshExpansion, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -85,16 +85,27 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
-        // And which clean-up passes ran over the translated code.
+        // And whether software BVH mode is active (skips DXR RayQuery substitution).
+        hash.update(&[u8::from(crate::rt::software_bvh())]);
+        // And which clean-up passes and host float rules ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        hash.update(&larp_shader::emit::host_rdna().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+fn with_mode<R>(emit: impl FnOnce() -> R) -> R {
+    if crate::rt::software_bvh() {
+        larp_shader::emit::with_software_bvh(emit)
+    } else {
+        emit()
+    }
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| with_mode(|| larp_shader::emit::translate(c)).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
 }
 
@@ -102,8 +113,109 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| with_mode(|| larp_shader::emit::translate_quad_masked(c)).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// A pixel program translated with triangle-input barycentric fallback
+/// (`larp_shader::emit::with_triangle_inputs`), cached beside its normal form.
+pub(crate) fn host_shader_triangle(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        with_mode(|| larp_shader::emit::with_triangle_inputs(|| larp_shader::emit::translate(c)))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, "shader-triangle.dxil", translate)
+}
+
+/// Quad-masked + triangle-input pixel translation, cached beside the others.
+pub(crate) fn host_shader_quad_triangle(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        with_mode(|| larp_shader::emit::with_triangle_inputs(|| larp_shader::emit::translate_quad_masked(c)))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, "shader-quad-triangle.dxil", translate)
+}
+
+/// A mesh shader translated into Compute expansion + vertex-pulling VS, cached on disk.
+pub(crate) fn host_shader_mesh_expansion(container: &[u8]) -> Result<MeshExpansion, String> {
+    let translate = |c: &[u8]| with_mode(|| larp_shader::emit::translate_mesh_expansion(c)).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else {
+        return translate(container);
+    };
+    let input = [
+        &build()[..],
+        &[u8::from(larp_shader::emit::host_uses_wave32())],
+        &[u8::from(with_mode(|| larp_shader::emit::differs_by_diagnostics(container)))],
+        &larp_shader::emit::rules_for(container)[..],
+        container,
+    ]
+    .concat();
+    let converter = ExpandMesh {
+        translate,
+        ran: AtomicBool::new(false),
+    };
+    for _ in 0..2 {
+        let path = cache
+            .get_or_convert(&converter, &input)
+            .map_err(|e| format!("{e:#}"))?;
+        if let Some(exp) = std::fs::read(&path).ok().and_then(|b| decode_expansion(&b)) {
+            let counter = if converter.ran.load(Ordering::Relaxed) { &MISSES } else { &HITS };
+            counter.fetch_add(1, Ordering::Relaxed);
+            return Ok(exp);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    translate(container)
+}
+
+struct ExpandMesh<F> {
+    translate: F,
+    ran: AtomicBool,
+}
+
+impl<F: Fn(&[u8]) -> Result<MeshExpansion, String> + Send + Sync> Converter for ExpandMesh<F> {
+    fn id(&self) -> &'static str {
+        "mesh-expand.bin"
+    }
+    fn version(&self) -> u32 {
+        2
+    }
+    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.ran.store(true, Ordering::Relaxed);
+        let exp = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        Ok(encode_expansion(&exp))
+    }
+}
+
+fn encode_expansion(exp: &MeshExpansion) -> Vec<u8> {
+    let compute = encode(&exp.compute);
+    let vertex = encode(&exp.vertex);
+    let mut out = Vec::with_capacity(16 + compute.len() + vertex.len());
+    out.extend(exp.bytes_per_group.to_le_bytes());
+    out.extend(exp.vertices_per_group.to_le_bytes());
+    out.extend((compute.len() as u32).to_le_bytes());
+    out.extend(&compute);
+    out.extend((vertex.len() as u32).to_le_bytes());
+    out.extend(&vertex);
+    out
+}
+
+fn decode_expansion(bytes: &[u8]) -> Option<MeshExpansion> {
+    let (bytes_per_group, rest) = bytes.split_first_chunk::<4>()?;
+    let (vertices_per_group, rest) = rest.split_first_chunk::<4>()?;
+    let (c_len, rest) = rest.split_first_chunk::<4>()?;
+    let c_len = u32::from_le_bytes(*c_len) as usize;
+    let (c_bytes, rest) = rest.split_at_checked(c_len)?;
+    let (v_len, rest) = rest.split_first_chunk::<4>()?;
+    let v_len = u32::from_le_bytes(*v_len) as usize;
+    let (v_bytes, _) = rest.split_at_checked(v_len)?;
+    Some(MeshExpansion {
+        compute: decode(c_bytes)?,
+        vertex: decode(v_bytes)?,
+        bytes_per_group: u32::from_le_bytes(*bytes_per_group),
+        vertices_per_group: u32::from_le_bytes(*vertices_per_group),
+    })
 }
 
 fn translation(
@@ -111,18 +223,134 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
+    let strips = postfx_strips(container);
+    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    let out = match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
             build(),
             larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            with_mode(|| larp_shader::emit::differs_by_diagnostics(container)),
+            &postfx_key(larp_shader::emit::rules_for(container), strips),
             container,
             translate,
         ),
         None => translate(container),
+    };
+    if strips.any() {
+        stripped(container, id, strips, &out);
+    }
+    out
+}
+
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+static ASKED: OnceLock<Strips> = OnceLock::new();
+
+/// Keeps the title's depth of field (`kept`) or leaves it out (`LARP_DEPTH_OF_FIELD`).
+pub fn ask_depth_of_field(kept: bool) {
+    ask(&KEEP_DEPTH_OF_FIELD, kept, "depth_of_field", |s| s.dof);
+}
+
+/// Keeps the vignette of the title's final composite (`kept`) or leaves it out (`LARP_VIGNETTE`).
+pub fn ask_vignette(kept: bool) {
+    ask(&KEEP_VIGNETTE, kept, "vignette", |s| s.vignette);
+}
+
+/// Keeps the screen gradient behind the dark screen edges (`kept`) or leaves it out (`LARP_DARK_EDGES`).
+pub fn ask_dark_edges(kept: bool) {
+    ask(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
+}
+
+/// Keeps the heat-haze shimmer distortion (`kept`) or takes the built-in zero-heat-haze skip path (`LARP_HEAT_HAZE`).
+pub fn ask_heat_haze(kept: bool) {
+    ask(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
+}
+
+fn ask(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
+    keep.store(kept, Ordering::Relaxed);
+    if let Some(&asked) = ASKED.get()
+        && left_out(asked) == kept
+    {
+        tracing::warn!(
+            row,
+            kept,
+            "screen effects: asked after the first translation, it takes effect at the next start"
+        );
+    }
+}
+
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool) -> Strips {
+    Strips {
+        vignette: !vignette,
+        gradient: !dark_edges,
+        dof: !depth_of_field,
+        heat_haze: !heat_haze,
+    }
+}
+
+fn postfx_asked() -> Strips {
+    *ASKED.get_or_init(|| {
+        let asked = strips_of(
+            KEEP_DEPTH_OF_FIELD.load(Ordering::Relaxed),
+            KEEP_VIGNETTE.load(Ordering::Relaxed),
+            KEEP_DARK_EDGES.load(Ordering::Relaxed),
+            KEEP_HEAT_HAZE.load(Ordering::Relaxed),
+        );
+        if asked.any() {
+            tracing::info!(
+                depth_of_field = !asked.dof,
+                vignette = !asked.vignette,
+                dark_edges = !asked.gradient,
+                heat_haze = !asked.heat_haze,
+                "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze, \
+                 LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES / LARP_HEAT_HAZE = 0): \
+                 the programs they change are translated without them"
+            );
+        }
+        asked
+    })
+}
+
+pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
+    let asked = postfx_asked();
+    if !asked.any() {
+        return Strips::default();
+    }
+    larp_shader::emit::postfx_strips_for(container, asked)
+}
+
+fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    hasher.update(&[
+        u8::from(strips.vignette),
+        u8::from(strips.gradient),
+        u8::from(strips.dof),
+        u8::from(strips.heat_haze),
+    ]);
+    *hasher.finalize().as_bytes()
+}
+
+fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
+    let hash = blake3::hash(container).to_hex();
+    let hash = &hash[..16];
+    match out {
+        Err(e) => tracing::warn!(
+            hash,
+            entry = id,
+            ?strips,
+            error = %e,
+            "screen effects left out: the program does not translate without them"
+        ),
+        Ok(_) => tracing::debug!(hash, entry = id, ?strips, "screen effects left out of this program"),
     }
 }
 

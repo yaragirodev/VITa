@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
@@ -308,7 +308,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::ScreenEffect(_) => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -321,6 +321,23 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 larp_core::i18n::language_tag(trimmed)
                     .and_then(|tag| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(tag)))
                     .map(|c| c.value)
+            }
+        }
+        Target::Ambient => {
+            let lower = text.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "0" | "off" | "false" | "no" | "") {
+                Some(2.0)
+            } else if lower == "flat"
+                || lower == "constant"
+                || lower.starts_with("constant:")
+            {
+                Some(1.0)
+            } else if lower == "estimate"
+                || lower.parse::<f32>().ok().is_some_and(|v| v.is_finite() && v > 0.0)
+            {
+                Some(0.0)
+            } else {
+                None
             }
         }
     };
@@ -365,6 +382,16 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
+        Target::Ambient => larp_gpu::ambient::ask(value.unwrap_or(0.0) as u32),
+        Target::ScreenEffect(effect) => {
+            let kept = value.is_none_or(|v| v >= 0.5);
+            match effect {
+                ScreenEffect::DepthOfField => larp_gpu::shader_cache::ask_depth_of_field(kept),
+                ScreenEffect::Vignette => larp_gpu::shader_cache::ask_vignette(kept),
+                ScreenEffect::DarkEdges => larp_gpu::shader_cache::ask_dark_edges(kept),
+                ScreenEffect::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(kept),
+            }
+        }
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -388,6 +415,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "ultra performance" => Some("menu.choice.ultra_performance"),
         "boost" => Some("menu.choice.boost"),
         "full" => Some("menu.choice.full"),
+        "estimate" => Some("menu.choice.estimate"),
+        "flat" => Some("menu.choice.flat"),
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
@@ -409,7 +438,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language | Target::Ambient | Target::ScreenEffect(_) | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -982,6 +1011,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Ambient
+            | Target::ScreenEffect(_)
             | Target::Language => None,
         }
     }
@@ -1028,6 +1059,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Ambient
+            | Target::ScreenEffect(_)
             | Target::Language => {}
         }
     }
